@@ -25,6 +25,7 @@ import json
 from datetime import datetime, timedelta
 import itertools
 import hmac
+import binascii
 
 from pgweb.util.contexts import render_pgweb
 from pgweb.util.misc import send_template_mail, generate_random_token, get_client_ip
@@ -835,22 +836,57 @@ def _encrypt_site_response(site, s, version):
         ))
 
 
-@queryparams('s', 'e', 'n', 'u')
+def _verify_pgauth_signature(request, site):
+    try:
+        received = base64.b64decode(request.headers.get("X-Pgauth-Sig", ""), validate=True)
+    except (binascii.Error, ValueError):
+        return HttpResponse("Could not parse signature", status=400)
+
+    expected = hmac.digest(
+        base64.b64decode(site.cryptkey),
+        request.body,
+        "sha512",
+    )
+
+    try:
+        j = json.loads(request.body)
+    except Exception:
+        return HttpResponse("Invalid JSON!", status=400)
+
+    if not isinstance(j['ts'], int):
+        return HttpResponse("Invalid timestamp", status=403)
+
+    if abs(j['ts'] - time.time()) > 300:
+        return HttpResponse("Out of range timestamp", status=403)
+
+    if hmac.compare_digest(expected, received):
+        return j
+
+    return HttpResponse("Unauthorized", status=401)
+
+
+@csrf_exempt
 def communityauth_search(request, siteid):
+    if request.method != "POST":
+        return HttpResponse("POST only please", status=405)
+
     # Perform a search for users. The response will be encrypted with the site
     # key to prevent abuse, therefor we need the site.
     site = get_object_or_404(CommunityAuthSite, pk=siteid)
 
+    if isinstance(r := _verify_pgauth_signature(request, site), HttpResponse):
+        return r
+
     q = Q(is_active=True)
-    if 's' in request.GET and request.GET['s']:
+    if 's' in r and r['s']:
         # General search term, match both name and email
-        q = q & (Q(email__icontains=request.GET['s']) | Q(first_name__icontains=request.GET['s']) | Q(last_name__icontains=request.GET['s']))
-    elif 'e' in request.GET and request.GET['e']:
-        q = q & Q(email__icontains=request.GET['e'])
-    elif 'n' in request.GET and request.GET['n']:
-        q = q & (Q(first_name__icontains=request.GET['n']) | Q(last_name__icontains=request.GET['n']))
-    elif 'u' in request.GET and request.GET['u']:
-        q = q & Q(username=request.GET['u'])
+        q = q & (Q(email__icontains=r['s']) | Q(first_name__icontains=r['s']) | Q(last_name__icontains=r['s']))
+    elif 'e' in r and r['e']:
+        q = q & Q(email__icontains=r['e'])
+    elif 'n' in r and r['n']:
+        q = q & (Q(first_name__icontains=r['n']) | Q(last_name__icontains=r['n']))
+    elif 'u' in r and r['u']:
+        q = q & Q(username=r['u'])
     else:
         raise Http404('No search term specified')
 
@@ -885,28 +921,13 @@ def communityauth_getkeys(request, siteid, since=None):
 
 @csrf_exempt
 def communityauth_subscribe(request, siteid):
-    if 'X-pgauth-sig' not in request.headers:
-        return HttpResponse("Missing signature header!", status=400)
-
-    try:
-        sig = base64.b64decode(request.headers['X-pgauth-sig'])
-    except Exception:
-        return HttpResponse("Invalid signature header!", status=400)
+    if request.method != 'POST':
+        return HttpResponse("POST only please", status=405)
 
     site = get_object_or_404(CommunityAuthSite, pk=siteid)
 
-    h = hmac.digest(
-        base64.b64decode(site.cryptkey),
-        msg=request.body,
-        digest='sha512',
-    )
-    if not hmac.compare_digest(h, sig):
-        return HttpResponse("Invalid signature!", status=401)
-
-    try:
-        j = json.loads(request.body)
-    except Exception:
-        return HttpResponse("Invalid JSON!", status=400)
+    if isinstance(j := _verify_pgauth_signature(request, site), HttpResponse):
+        return j
 
     if 'u' not in j:
         return HttpResponse("Missing parameter", status=400)

@@ -309,6 +309,34 @@ def auth_api(request):
     return HttpResponse("OK", status=200)
 
 
+def _sign_pgauth_request(bodystruct):
+    body = json.dumps({
+        'ts': int(time.time()),
+        **bodystruct,
+    })
+
+    h = hmac.digest(
+        base64.b64decode(settings.PGAUTH_KEY),
+        msg=bytes(body, 'utf-8'),
+        digest='sha512',
+    )
+
+    return body, base64.b64encode(h)
+
+
+def _post_signed_pgauth(suburl, bodystruct):
+    body, signature = _sign_pgauth_request(bodystruct)
+
+    return requests.post(
+        '{}{}'.format(settings.PGAUTH_REDIRECT, suburl),
+        data=body,
+        headers={
+            'X-pgauth-sig': signature,
+        },
+        timeout=10,
+    )
+
+
 # Perform a search in the central system. Note that the results are returned as an
 # array of dicts, and *not* as User objects. To be able to for example reference the
 # user through a ForeignKey, a User object must be materialized locally. We don't do
@@ -325,11 +353,8 @@ def user_search(searchterm=None, userid=None):
     else:
         q = {'s': searchterm}
 
-    r = requests.get(
-        '{0}search/'.format(settings.PGAUTH_REDIRECT),
-        params=q,
-        timeout=10,
-    )
+    r = _post_signed_pgauth('search/', q)
+
     if r.status_code != 200:
         return []
 
@@ -355,24 +380,9 @@ def user_search(searchterm=None, userid=None):
 def subscribe_to_user_changes(userid):
     socket.setdefaulttimeout(10)
 
-    body = json.dumps({
+    _post_signed_pgauth('subscribe/', {
         'u': userid,
     })
-
-    h = hmac.digest(
-        base64.b64decode(settings.PGAUTH_KEY),
-        msg=bytes(body, 'utf-8'),
-        digest='sha512',
-    )
-
-    # Ignore the result code, just post it
-    requests.post(
-        '{0}subscribe/'.format(settings.PGAUTH_REDIRECT),
-        data=body,
-        headers={
-            'X-pgauth-sig': base64.b64encode(h),
-        },
-    )
 
 
 # Import a user into the local authentication system. Will initially
